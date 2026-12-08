@@ -1,5 +1,9 @@
 <p align="center">
-  <img src=".github/logo.png" width="128" height="128" alt="PhantomLTU Logo" />
+  <img src=".github/banner.jpg" width="100%" alt="PhantomLTU Banner" />
+</p>
+
+<p align="center">
+  <img src=".github/logo.png" width="96" height="96" alt="PhantomLTU Logo" />
   <h1 align="center">PhantomLTU</h1>
   <p align="center">
     <strong>Location Testing Utility for Android (Java, Kotlin &amp; Flutter) — No Root Required</strong>
