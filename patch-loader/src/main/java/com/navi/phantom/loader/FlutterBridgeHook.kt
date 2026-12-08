@@ -1,6 +1,7 @@
 package com.navi.phantom.loader
 
 import android.location.Location
+import android.os.Build
 import co.touchlab.kermit.Logger
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -15,17 +16,18 @@ import java.util.Collections
 import java.util.WeakHashMap
 
 /**
- * Hooks Flutter's platform channel registration APIs (`MethodChannel` and `BasicMessageChannel`)
- * to intercept location responses before they reach Dart.
+ * Hooks Flutter's platform channel registration APIs (`MethodChannel`, `BasicMessageChannel`,
+ * and `EventChannel`) to intercept location responses and streams before they reach Dart.
  *
  * Channel names are captured dynamically at channel construction/registration time rather than
  * hardcoded, so obfuscated or custom channel names are handled transparently.
  *
  * For each registered handler:
  * 1. The handler is wrapped in a dynamic proxy.
- * 2. Incoming calls are forwarded to the original native handler.
- * 3. Outgoing results (`MethodChannel.Result.success` / `BasicMessageChannel.Reply.reply`)
- *    are rewritten with spoofed location data when spoofing is active.
+ * 2. Incoming calls/subscriptions are forwarded to the original native handler.
+ * 3. Outgoing results (`MethodChannel.Result.success`, `BasicMessageChannel.Reply.reply`,
+ *    and `EventChannel.EventSink.success`) are rewritten with spoofed location data when
+ *    spoofing is active.
  */
 object FlutterBridgeHook {
 
@@ -39,24 +41,43 @@ object FlutterBridgeHook {
     private const val MESSAGE_HANDLER = "io.flutter.plugin.common.BasicMessageChannel\$MessageHandler"
     private const val MESSAGE_REPLY = "io.flutter.plugin.common.BasicMessageChannel\$Reply"
 
+    private const val EVENT_CHANNEL = "io.flutter.plugin.common.EventChannel"
+    private const val STREAM_HANDLER = "io.flutter.plugin.common.EventChannel\$StreamHandler"
+    private const val EVENT_SINK = "io.flutter.plugin.common.EventChannel\$EventSink"
+
     /** Maps channel instances to their registered channel name (captured from constructors). */
     private val channelNames: MutableMap<Any, String> = Collections.synchronizedMap(WeakHashMap())
 
     private val LAT_KEYS = setOf("latitude", "lat")
     private val LNG_KEYS = setOf("longitude", "lng", "lon", "long")
     private val ALT_KEYS = setOf("altitude", "alt")
-    private val ACCURACY_KEYS = setOf("accuracy", "horizontalAccuracy")
+    private val ACCURACY_KEYS = setOf("accuracy", "horizontalAccuracy", "horizontal_accuracy")
+    private val ALT_ACCURACY_KEYS = setOf(
+        "altitude_accuracy", "altitudeAccuracy", "vertical_accuracy", "verticalAccuracy"
+    )
     private val SPEED_KEYS = setOf("speed")
+    private val SPEED_ACCURACY_KEYS = setOf(
+        "speed_accuracy", "speedAccuracy", "speedAccuracyMetersPerSecond"
+    )
     private val BEARING_KEYS = setOf("bearing", "heading")
+    private val BEARING_ACCURACY_KEYS = setOf(
+        "heading_accuracy", "headingAccuracy", "bearing_accuracy", "bearingAccuracy"
+    )
     private val TIME_KEYS = setOf("timestamp", "time")
-    private val MOCK_KEYS = setOf("is_mocked", "isMocked", "mock", "isMock", "isFromMockProvider")
+    private val ELAPSED_NANOS_KEYS = setOf("elapsedRealtimeNanos", "elapsed_realtime_nanos")
+    private val SATELLITE_KEYS = setOf("satelliteNumber", "satellites")
+    private val PROVIDER_KEYS = setOf("provider")
+    private val MOCK_KEYS = setOf(
+        "is_mocked", "isMocked", "mock", "isMock", "mocked", "isFromMockProvider"
+    )
 
     @JvmStatic
     fun apply(classLoader: ClassLoader) {
         val methodChannelClass = XposedHelpers.findClassIfExists(METHOD_CHANNEL, classLoader)
         val basicChannelClass = XposedHelpers.findClassIfExists(BASIC_MESSAGE_CHANNEL, classLoader)
+        val eventChannelClass = XposedHelpers.findClassIfExists(EVENT_CHANNEL, classLoader)
 
-        if (methodChannelClass == null && basicChannelClass == null) {
+        if (methodChannelClass == null && basicChannelClass == null && eventChannelClass == null) {
             log.d { "Flutter embedding classes not found, skipping" }
             return
         }
@@ -72,11 +93,16 @@ object FlutterBridgeHook {
             hookChannelConstructors(basicChannelClass, "BasicMessageChannel")
             hookBasicMessageChannelSetHandler(basicChannelClass, classLoader)
         }
+
+        if (eventChannelClass != null) {
+            hookChannelConstructors(eventChannelClass, "EventChannel")
+            hookEventChannelSetHandler(eventChannelClass, classLoader)
+        }
     }
 
     /**
      * Captures the channel name passed to the channel constructor at registration time.
-     * Both MethodChannel and BasicMessageChannel take `(BinaryMessenger, String name, ...)`.
+     * MethodChannel, BasicMessageChannel, and EventChannel all take `(BinaryMessenger, String name, ...)`.
      */
     private fun hookChannelConstructors(channelClass: Class<*>, label: String) {
         try {
@@ -174,10 +200,42 @@ object FlutterBridgeHook {
         }
     }
 
+    private fun hookEventChannelSetHandler(eventChannelClass: Class<*>, cl: ClassLoader) {
+        val streamHandlerClass = XposedHelpers.findClassIfExists(STREAM_HANDLER, cl) ?: return
+        val eventSinkClass = XposedHelpers.findClassIfExists(EVENT_SINK, cl) ?: return
+
+        try {
+            XposedBridge.hookAllMethods(
+                eventChannelClass,
+                "setStreamHandler",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                        val originalHandler = param.args.firstOrNull() ?: return
+                        if (isWrappedHandler(originalHandler)) return
+
+                        val channelName = getChannelName(param.thisObject)
+                        val proxy = Proxy.newProxyInstance(
+                            cl,
+                            arrayOf(streamHandlerClass),
+                            StreamHandlerProxy(channelName, originalHandler, eventSinkClass, cl)
+                        )
+                        param.args[0] = proxy
+                        log.d { "Wrapped EventChannel stream handler for channel: $channelName" }
+                    }
+                }
+            )
+            log.d { "Hooked EventChannel.setStreamHandler" }
+        } catch (t: Throwable) {
+            log.w(t) { "Failed to hook EventChannel.setStreamHandler" }
+        }
+    }
+
     private fun isWrappedHandler(handler: Any): Boolean {
         if (!Proxy.isProxyClass(handler.javaClass)) return false
         val invocationHandler = Proxy.getInvocationHandler(handler)
-        return invocationHandler is MethodCallHandlerProxy || invocationHandler is MessageHandlerProxy
+        return invocationHandler is MethodCallHandlerProxy ||
+            invocationHandler is MessageHandlerProxy ||
+            invocationHandler is StreamHandlerProxy
     }
 
     private class MethodCallHandlerProxy(
@@ -266,6 +324,46 @@ object FlutterBridgeHook {
         }
     }
 
+    private class StreamHandlerProxy(
+        private val channelName: String,
+        private val originalHandler: Any,
+        private val eventSinkClass: Class<*>,
+        private val cl: ClassLoader
+    ) : InvocationHandler {
+        override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? {
+            handleObjectMethod(originalHandler, method, args)?.let { return it }
+
+            if (method.name == "onListen" && args != null && args.size >= 2) {
+                val arguments = args[0]
+                val originalSink = args[1]
+                if (originalSink != null) {
+                    val wrappedSink = Proxy.newProxyInstance(
+                        cl,
+                        arrayOf(eventSinkClass),
+                        EventSinkProxy(channelName, originalSink)
+                    )
+                    return invokeTarget(method, originalHandler, arrayOf(arguments, wrappedSink))
+                }
+            }
+            return invokeTarget(method, originalHandler, args)
+        }
+    }
+
+    private class EventSinkProxy(
+        private val channelName: String,
+        private val originalSink: Any
+    ) : InvocationHandler {
+        override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? {
+            handleObjectMethod(originalSink, method, args)?.let { return it }
+
+            if (method.name == "success" && args != null && args.isNotEmpty()) {
+                val rewritten = rewriteResult(args[0], channelName, "onListen")
+                return invokeTarget(method, originalSink, arrayOf(rewritten))
+            }
+            return invokeTarget(method, originalSink, args)
+        }
+    }
+
     private fun handleObjectMethod(target: Any, method: Method, args: Array<out Any?>?): Any? {
         return when (method.name) {
             "toString" -> if (args.isNullOrEmpty()) target.toString() else null
@@ -291,6 +389,13 @@ object FlutterBridgeHook {
         if (result == null) return null
         val fake = LocationHelper.createFakeLocation() ?: return result
 
+        if (result is Boolean && result && methodName != null &&
+            methodName.contains("mock", ignoreCase = true)
+        ) {
+            log.d { "Rewrote mock check result for $channelName#$methodName -> false" }
+            return false
+        }
+
         val rewritten = rewriteValue(result, fake)
         if (rewritten !== result) {
             log.d {
@@ -311,6 +416,30 @@ object FlutterBridgeHook {
         }
     }
 
+    private fun getVerticalAccuracy(fake: Location): Double =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && fake.hasVerticalAccuracy()) {
+            fake.verticalAccuracyMeters.toDouble()
+        } else {
+            15.0
+        }
+
+    private fun getSpeedAccuracy(fake: Location): Double =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && fake.hasSpeedAccuracy()) {
+            fake.speedAccuracyMetersPerSecond.toDouble()
+        } else {
+            0.5
+        }
+
+    private fun getBearingAccuracy(fake: Location): Double =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && fake.hasBearingAccuracy()) {
+            fake.bearingAccuracyDegrees.toDouble()
+        } else {
+            10.0
+        }
+
+    private fun getSatellites(fake: Location): Int =
+        fake.extras?.getInt("satellites", 10) ?: 10
+
     private fun rewriteMap(map: Map<*, *>, fake: Location): Map<*, *> {
         val keys = map.keys.mapNotNull { it as? String }
         val hasLat = keys.any { it in LAT_KEYS }
@@ -325,9 +454,15 @@ object FlutterBridgeHook {
                     in LNG_KEYS -> fake.longitude
                     in ALT_KEYS -> fake.altitude
                     in ACCURACY_KEYS -> fake.accuracy.toDouble()
+                    in ALT_ACCURACY_KEYS -> getVerticalAccuracy(fake)
                     in SPEED_KEYS -> fake.speed.toDouble()
+                    in SPEED_ACCURACY_KEYS -> getSpeedAccuracy(fake)
                     in BEARING_KEYS -> fake.bearing.toDouble()
+                    in BEARING_ACCURACY_KEYS -> getBearingAccuracy(fake)
                     in TIME_KEYS -> if (v is Long) fake.time else fake.time.toDouble()
+                    in ELAPSED_NANOS_KEYS -> fake.elapsedRealtimeNanos
+                    in SATELLITE_KEYS -> getSatellites(fake)
+                    in PROVIDER_KEYS -> "gps"
                     in MOCK_KEYS -> false
                     else -> rewriteValue(v, fake)
                 }
@@ -388,9 +523,15 @@ object FlutterBridgeHook {
                     in LNG_KEYS -> { obj.put(k, fake.longitude); changed = true }
                     in ALT_KEYS -> { obj.put(k, fake.altitude); changed = true }
                     in ACCURACY_KEYS -> { obj.put(k, fake.accuracy.toDouble()); changed = true }
+                    in ALT_ACCURACY_KEYS -> { obj.put(k, getVerticalAccuracy(fake)); changed = true }
                     in SPEED_KEYS -> { obj.put(k, fake.speed.toDouble()); changed = true }
+                    in SPEED_ACCURACY_KEYS -> { obj.put(k, getSpeedAccuracy(fake)); changed = true }
                     in BEARING_KEYS -> { obj.put(k, fake.bearing.toDouble()); changed = true }
+                    in BEARING_ACCURACY_KEYS -> { obj.put(k, getBearingAccuracy(fake)); changed = true }
                     in TIME_KEYS -> { obj.put(k, fake.time); changed = true }
+                    in ELAPSED_NANOS_KEYS -> { obj.put(k, fake.elapsedRealtimeNanos); changed = true }
+                    in SATELLITE_KEYS -> { obj.put(k, getSatellites(fake)); changed = true }
+                    in PROVIDER_KEYS -> { obj.put(k, "gps"); changed = true }
                     in MOCK_KEYS -> { obj.put(k, false); changed = true }
                 }
             }
