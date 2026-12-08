@@ -125,6 +125,7 @@ object LSPApplication {
             PoshanBypass.apply(appClassLoader)
             XposedHidingBypass.apply(appClassLoader)
             FusedLocationHook.apply(appClassLoader)
+            FlutterBridgeHook.apply(appClassLoader)
         }
 
         log.i { "Phantom bootstrap completed" }
