@@ -325,7 +325,9 @@ class PhantomPatcher(args: Array<String>) {
         val patchedInfo = extractOriginIfPatched(srcApkFile)
         val effectiveSrcFile = patchedInfo?.tempFile ?: srcApkFile
         val previousConfig = patchedInfo?.previousConfig
-        val alignedTempFile = File.createTempFile("phantom-aligned-", ".apk", outputFile.parentFile)
+        val alignedTempFile = File.createTempFile("phantom-aligned-", ".apk", outputFile.parentFile).apply {
+            delete()
+        }
         var minSdkForSigning = 28
 
         try {
