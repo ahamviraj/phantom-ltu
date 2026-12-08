@@ -45,8 +45,22 @@ object FlutterBridgeHook {
     private const val STREAM_HANDLER = "io.flutter.plugin.common.EventChannel\$StreamHandler"
     private const val EVENT_SINK = "io.flutter.plugin.common.EventChannel\$EventSink"
 
+    fun interface ChannelResultRewriter {
+        fun rewrite(channelName: String, methodName: String?, result: Any?): Any?
+    }
+
     /** Maps channel instances to their registered channel name (captured from constructors). */
     private val channelNames: MutableMap<Any, String> = Collections.synchronizedMap(WeakHashMap())
+
+    /** Custom result rewriters keyed by channel name prefix (matched case-insensitively). */
+    private val prefixRewriters: MutableList<Pair<String, ChannelResultRewriter>> =
+        Collections.synchronizedList(mutableListOf())
+
+    @JvmStatic
+    fun registerPrefixRewriter(prefix: String, rewriter: ChannelResultRewriter) {
+        prefixRewriters.add(prefix to rewriter)
+        log.d { "Registered prefix rewriter for '$prefix'" }
+    }
 
     private val LAT_KEYS = setOf("latitude", "lat")
     private val LNG_KEYS = setOf("longitude", "lng", "lon", "long")
@@ -87,11 +101,13 @@ object FlutterBridgeHook {
         if (methodChannelClass != null) {
             hookChannelConstructors(methodChannelClass, "MethodChannel")
             hookMethodChannelSetHandler(methodChannelClass, classLoader)
+            hookMethodChannelInvokeMethod(methodChannelClass)
         }
 
         if (basicChannelClass != null) {
             hookChannelConstructors(basicChannelClass, "BasicMessageChannel")
             hookBasicMessageChannelSetHandler(basicChannelClass, classLoader)
+            hookBasicMessageChannelSend(basicChannelClass)
         }
 
         if (eventChannelClass != null) {
@@ -228,6 +244,60 @@ object FlutterBridgeHook {
         } catch (t: Throwable) {
             log.w(t) { "Failed to hook EventChannel.setStreamHandler" }
         }
+    }
+
+    private fun hookMethodChannelInvokeMethod(methodChannelClass: Class<*>) {
+        try {
+            XposedBridge.hookAllMethods(
+                methodChannelClass,
+                "invokeMethod",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                        if (prefixRewriters.isEmpty()) return
+                        val channelName = getChannelName(param.thisObject)
+                        val methodName = param.args.getOrNull(0) as? String
+                        if (param.args.size >= 2 && param.args[1] != null) {
+                            param.args[1] = applyPrefixRewriters(channelName, methodName, param.args[1])
+                        }
+                    }
+                }
+            )
+            log.d { "Hooked MethodChannel.invokeMethod" }
+        } catch (t: Throwable) {
+            log.w(t) { "Failed to hook MethodChannel.invokeMethod" }
+        }
+    }
+
+    private fun hookBasicMessageChannelSend(basicChannelClass: Class<*>) {
+        try {
+            XposedBridge.hookAllMethods(
+                basicChannelClass,
+                "send",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                        if (prefixRewriters.isEmpty()) return
+                        val channelName = getChannelName(param.thisObject)
+                        if (param.args.isNotEmpty() && param.args[0] != null) {
+                            param.args[0] = applyPrefixRewriters(channelName, null, param.args[0])
+                        }
+                    }
+                }
+            )
+            log.d { "Hooked BasicMessageChannel.send" }
+        } catch (t: Throwable) {
+            log.w(t) { "Failed to hook BasicMessageChannel.send" }
+        }
+    }
+
+    private fun applyPrefixRewriters(channelName: String, methodName: String?, value: Any?): Any? {
+        var current = value
+        val snapshot = synchronized(prefixRewriters) { prefixRewriters.toList() }
+        for ((prefix, rewriter) in snapshot) {
+            if (channelName.startsWith(prefix, ignoreCase = true)) {
+                current = rewriter.rewrite(channelName, methodName, current)
+            }
+        }
+        return current
     }
 
     private fun isWrappedHandler(handler: Any): Boolean {
@@ -387,17 +457,20 @@ object FlutterBridgeHook {
 
     private fun rewriteResult(result: Any?, channelName: String, methodName: String?): Any? {
         if (result == null) return null
-        val fake = LocationHelper.createFakeLocation() ?: return result
 
-        if (result is Boolean && result && methodName != null &&
+        var current: Any? = applyPrefixRewriters(channelName, methodName, result)
+
+        val fake = LocationHelper.createFakeLocation() ?: return current
+
+        if (current is Boolean && current && methodName != null &&
             methodName.contains("mock", ignoreCase = true)
         ) {
             log.d { "Rewrote mock check result for $channelName#$methodName -> false" }
             return false
         }
 
-        val rewritten = rewriteValue(result, fake)
-        if (rewritten !== result) {
+        val rewritten = rewriteValue(current, fake)
+        if (rewritten !== current) {
             log.d {
                 val op = if (methodName != null) "$channelName#$methodName" else channelName
                 "Rewrote Flutter bridge result for $op"
