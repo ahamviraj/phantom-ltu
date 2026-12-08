@@ -415,8 +415,10 @@ class PhantomPatcher(args: Array<String>) {
                         ) {
                             continue
                         }
+                        val mayCompress = !name.endsWith(".so", ignoreCase = true) &&
+                            !name.endsWith(".arsc", ignoreCase = true)
                         entry.open().use { input ->
-                            dstZFile.add(name, input)
+                            dstZFile.add(name, input, mayCompress)
                         }
                     }
                     dstZFile.realign()
@@ -498,7 +500,13 @@ class PhantomPatcher(args: Array<String>) {
                         (name.endsWith(".SF") || name.endsWith(".MF") || name.endsWith(".RSA") ||
                             name.endsWith(".DSA") || name.endsWith(".EC"))
                     ) continue
-                    srcZFile.addFileLink(name, name)
+                    if (name.endsWith(".so", ignoreCase = true)) {
+                        entry.open().use { input ->
+                            dstZFile.add(name, input, false)
+                        }
+                    } else {
+                        srcZFile.addFileLink(name, name)
+                    }
                 }
 
                 dstZFile.realign()
