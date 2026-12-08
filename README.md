@@ -3,11 +3,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/logo.png" width="96" height="96" alt="PhantomLTU Logo" />
-  <h1 align="center">PhantomLTU</h1>
   <p align="center">
-    <strong>Location Testing Utility for Android (Java, Kotlin &amp; Flutter) — No Root Required</strong>
-    <br />
     Patch any app or split APK bundle to simulate realistic GPS coordinates, bypass integrity &amp; anti-tamper checks, and test location-aware flows with a single tap.
   </p>
 </p>
